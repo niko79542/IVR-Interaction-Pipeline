@@ -4,6 +4,33 @@ An idempotent, fault-tolerant PySpark ETL pipeline that ingests Genesys-style te
 
 ---
 
+## Quick start
+
+Run these commands from the project root on Linux, WSL, or macOS with GNU Make, Python 3 with `venv`, and Java on your PATH. The local test environment uses Python 3.14 and OpenJDK 25.
+
+```bash
+make setup      # Create .venv and install requirements.txt
+make pipeline   # Process the included batch and verify the results
+make test       # Run the full pytest suite
+```
+
+Make uses the virtual environment directly. Run `make help` to list the available commands.
+
+| Command | Effect |
+| --- | --- |
+| `make ingest` | Read `data/batch_0D1/events.jsonl` and replace the clean Parquet and DLQ directories under `data/output_01`. |
+| `make reconcile` | Check existing outputs against the batch's ground truth. A mismatch returns a nonzero exit code. |
+| `make pipeline` | Run ingestion and then reconciliation. The input batch stays unchanged. |
+| `make test` | Run tests against the included fixtures and synthetic cases using temporary outputs. |
+| `make generate` | Replace the batch's `events.jsonl` and `ground_truth.json` with a fresh synthetic dataset. |
+
+To try a separate batch without changing the included data or outputs, override both paths.
+
+```bash
+make generate BATCH=data/demo
+make pipeline BATCH=data/demo OUT=data/demo_output
+```
+
 ## Architecture & Data Flow
 
 1. **Raw Ingestion (`events.jsonl`):** Reads raw JSONL telemetry and preserves the original payload (`raw_json`) for auditability and replay.
@@ -26,6 +53,7 @@ An idempotent, fault-tolerant PySpark ETL pipeline that ingests Genesys-style te
 
 ```text
 etl_project/
+├── Makefile                      # Setup, pipeline, and test commands
 ├── data/
 │   ├── batch_0D1/
 │   │   ├── events.jsonl          # 7,692 raw synthetic IVR events
