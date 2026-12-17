@@ -87,7 +87,7 @@ def generate_batch(
                 duration_sec=duration_sec,
                 rng=rng,
             )
-            canonical_events.append(rec)
+            canonical = rec
             emitted_records.append(copy.deepcopy(rec))
 
             # 1. Duplicate delivery (retry storm / duplicate event_id)
@@ -101,6 +101,10 @@ def generate_batch(
                 late_rec["duration_sec"] = round(max(0.0, rec["duration_sec"] + rng.uniform(-5.0, 15.0)), 2)
                 late_rec["payload"]["reprocessed"] = True
                 emitted_records.append(late_rec)
+                # Each event has at most one authoritative correction in this simulation.
+                canonical = late_rec
+
+            canonical_events.append(canonical)
 
             # 3. Malformed / invalid records (should land in DLQ)
             if rng.random() < bad_record_rate:

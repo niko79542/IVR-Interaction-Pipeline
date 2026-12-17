@@ -12,12 +12,10 @@ An idempotent, fault-tolerant PySpark ETL pipeline that ingests Genesys-style te
    - Parses `payload` per row using `F.from_json` against an explicit `PAYLOAD_SCHEMA` to catch mixed-type records where string payloads widen the inferred schema.
    - Detects unexpected top-level schema drift (e.g., `billing_tier_v2`) dynamically with `functools.reduce`.
    - Routes any record with one or more validation failures to `dlq_events_jsonl` with explicit `dlq_reason` flags and the full `raw_json` record.
-3. **Idempotent Deduplication:**
-   - Partitions valid events by `event_id` and selects a single deterministic winner using:
-     ```sql
-     ORDER BY event_ts DESC, duration_sec DESC, session_id ASC
-     ```
-   - Guarantees identical output across retries and re-runs.
+3. **Correction-aware deduplication**
+   - Within each batch, Spark ranks valid records by `event_id` and keeps one row per ID. In this simulation, `payload.reprocessed = true` marks an authoritative correction, even when it moves the event time earlier.
+   - The latest event timestamp wins within each priority group. Stable tie-breakers cover the remaining output fields. See [deduplication rules](rulesForDeDupe.md) for details.
+   - The generator uses each corrected event once when calculating ground truth. Batch `0D1` contains 251 corrections and yields 6,961 clean events across 2,000 sessions, totaling 450,352.81 seconds.
 4. **Automated Reconciliation (`src/reconcile.py`):**
    - Compares `clean_events_parquet` against `ground_truth.json` for exact event count, unique sessions, key uniqueness, zero nulls in required keys, and aggregate `duration_sec` within floating-point tolerance.
    - Exits `0` on full pass and `1` on any invariant failure so it can gate CI/CD or scheduled jobs.
@@ -41,4 +39,5 @@ etl_project/
 ├── tests/
 │   ├── conftest.py               # Shared SparkSession fixture
 │   └── test_pipeline.py          # End-to-end, idempotency, drift & failure tests
-└── generate_events.py            # Synthetic batch generator with injected edge cases
+└── scripts/generate_events.py            # Synthetic batch generator with injected edge cases
+```

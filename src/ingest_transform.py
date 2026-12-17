@@ -74,7 +74,12 @@ def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
     else:
         has_extra_cols_expr = F.lit(False)
 
-    payload_str = F.col("payload").cast("string")
+    # Spark infers a struct when all payloads are objects, a string for mixed batches.
+    payload_str = (
+        F.to_json("payload")
+        if isinstance(raw_df.schema["payload"].dataType, StructType)
+        else F.col("payload").cast("string")
+    )
     parsed_payload = F.from_json(payload_str, PAYLOAD_SCHEMA)
     payload_valid = (
         F.col("payload").isNotNull()
@@ -144,9 +149,14 @@ def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
     )
 
     dedupe_window = Window.partitionBy("event_id").orderBy(
+        # A valid correction can move the event time backwards.
+        F.coalesce(F.col("payload.reprocessed"), F.lit(False)).desc(),
         F.col("event_ts").desc(),
         F.col("duration_sec").desc(),
         F.col("session_id").asc(),
+        F.col("channel").asc(),
+        F.col("event_type").asc(),
+        F.to_json("payload").asc(),
     )
 
     print(f"DEBUG dlq_df.count(): {dlq_df.count()}")

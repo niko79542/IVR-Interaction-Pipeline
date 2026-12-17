@@ -1,4 +1,5 @@
 import json
+import random
 from pathlib import Path
 
 from src.ingest_transform import run_pipeline
@@ -149,3 +150,41 @@ def test_reconcile_fails_on_duration_mismatch(spark, tmp_path: Path) -> None:
     )
 
     assert reconcile(clean_parquet=clean_dir, ground_truth_path=truth_path) is False
+
+def test_correction_priority_and_stable_ties(spark, tmp_path: Path) -> None:
+    original = {
+        "session_id": "sess_1", "event_id": "corrected", "channel": "ivr",
+        "event_type": "TRANSFER", "duration_sec": 100.0,
+        "event_ts": "2026-12-17T10:30:00Z", "payload": {"queue_id": "q_1"},
+    }
+    correction = {
+        **original, "event_ts": "2026-12-17T10:15:00Z", "duration_sec": 20.0,
+        "payload": {"queue_id": "q_2", "reprocessed": True},
+    }
+    records = [
+        original, original, correction,
+        {**correction, "event_ts": "2026-12-17T10:00:00Z", "duration_sec": 50.0},
+        {**original, "event_id": "fallback"},
+        {**correction, "event_id": "fallback", "duration_sec": -1.0},
+        {**original, "event_id": "tie", "payload": {"queue_id": "q_9"}},
+        {**original, "event_id": "tie"},
+        {**original, "event_id": "retry"},
+        {**original, "event_id": "retry"},
+    ]
+    path = tmp_path / "events.jsonl"
+
+    def run_batch(out):
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        run_pipeline(path, out)
+        dlq = spark.read.json(str(out / "dlq_events_jsonl")).collect()
+        assert [(r.event_id, r.dlq_reason) for r in dlq] == [("fallback", "invalid_duration_sec")]
+        return spark.read.parquet(str(out / "clean_events_parquet")).orderBy("event_id").collect()
+
+    first = run_batch(tmp_path / "first")
+    assert [r.event_id for r in first] == ["corrected", "fallback", "retry", "tie"]
+    assert first[0].payload.reprocessed is True
+    assert first[0].duration_sec == 20.0
+    assert first[1].duration_sec == 100.0
+    assert first[3].payload.queue_id == "q_1"
+    random.Random(42).shuffle(records)
+    assert run_batch(tmp_path / "shuffled") == first
