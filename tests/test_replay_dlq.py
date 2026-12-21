@@ -114,3 +114,47 @@ def test_replay_keeps_one_winner(replay_outcomes, event_id, time, duration, repr
         for row in replay_outcomes if row.event_id == event_id
     ]
     assert winners == [(f"2026-01-02 {time}", duration, reprocessed)]
+
+
+def test_backfill_and_replay_reconcile_across_dates(tmp_path, spark):
+    from src.reconcile import reconcile
+
+    clean = tmp_path / "clean_events_parquet"
+    dlq = tmp_path / "dlq_events_jsonl"
+    raw = tmp_path / "batch.jsonl"
+    truth = tmp_path / "truth.json"
+
+    def event(key, day, duration):
+        return dict(event_id=key, session_id="s", channel="ivr", event_type="TRANSFER",
+                    event_ts=f"2026-01-0{day}T10:00:00Z", duration_sec=duration,
+                    payload={"queue_id": "q"})
+
+    def ingest(*rows):
+        raw.write_text("\n".join(map(json.dumps, rows)))
+        run_pipeline(raw, tmp_path)
+
+    def check(count, duration, pending):
+        truth.write_text(json.dumps(dict(canonical_event_count=count, unique_sessions=1,
+                                         total_duration_sec=duration, dlq_count=pending)))
+        return reconcile(clean, truth, dlq)
+
+    ingest(event("fixed", 1, 10), event("moves", 2, 20), event("new", 3, -1))
+    untouched = clean / "event_date=2026-01-01"
+
+    def snapshot():
+        return [(p.name, p.stat().st_ino, p.stat().st_mtime_ns)
+                for p in sorted(untouched.glob("*.parquet"))]
+
+    original = snapshot()
+    assert original
+    ingest(event("other", 3, 5), event("moves", 3, -1))
+    assert snapshot() == original
+    assert check(3, 35, 2)
+    repairs = {"new": {"duration_sec": 4.25}, "moves": {"duration_sec": 25}}
+    assert replay_dlq(tmp_path, repair_map=repairs) == 2
+    assert snapshot() == original
+    assert not (clean / "event_date=2026-01-02").exists()
+    assert check(4, 44.25, 0)
+    assert not check(4, 44.25, 1)
+    assert replay_dlq(tmp_path, repair_map=repairs) == 0
+    assert check(4, 44.25, 0)

@@ -47,7 +47,7 @@ def reconcile(
     distinct_events = int(agg["distinct_event_ids"])
     actual_sessions = int(agg["actual_unique_sessions"])
     actual_duration = round(float(agg["actual_total_duration_sec"]), 2)
-    null_key_rows = int(agg["null_key_rows"])
+    null_key_rows = int(agg["null_key_rows"] or 0)
 
     expected_events = int(truth["canonical_event_count"])
     expected_sessions = int(truth["unique_sessions"])
@@ -82,8 +82,16 @@ def reconcile(
         ),
     ]
 
-    if dlq_jsonl is not None and dlq_jsonl.exists():
-        dlq_count = spark.read.json(str(dlq_jsonl)).count()
+    if "dlq_count" in truth:
+        expected_dlq = int(truth["dlq_count"])
+        actual_dlq = (
+            spark.read.text(str(dlq_jsonl)).count()
+            if dlq_jsonl is not None and dlq_jsonl.exists() else None
+        )
+        checks.append(("dlq_count_exact", actual_dlq == expected_dlq,
+                       f"actual={actual_dlq}, expected={expected_dlq}"))
+    elif dlq_jsonl is not None and dlq_jsonl.exists():
+        dlq_count = spark.read.text(str(dlq_jsonl)).count()
         checks.append(("dlq_present_for_bad_records", dlq_count > 0, f"dlq_count={dlq_count}"))
 
     if raw_jsonl is not None and raw_jsonl.exists() and "raw_emitted_count" in truth:

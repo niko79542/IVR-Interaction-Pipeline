@@ -62,30 +62,14 @@ def replay_dlq(output_dir: Path, reasons: set[str] | None = None,
 
         spark = ingest.build_spark("dlq-replay")
         valid, rejected = ingest.validate_events(spark.read.json(str(candidates)))
-        existing = spark.read.parquet(str(clean))
-        merged = ingest.deduplicate_events(existing.unionByName(valid))
         pending = spark.read.schema(rejected.schema).json(str(remaining))
-        merged.write.parquet(str(stage / clean.name))
-        pending.unionByName(rejected).write.json(str(stage / dlq.name))
-
-        # Publish clean first so an interruption leaves pending repairs retryable.
-        # Keep backups outside the temporary directory if rollback itself fails.
-        for target in (clean, dlq):
-            backup = output_dir / f".{target.name}.previous"
-            if backup.exists():
-                raise FileExistsError(backup)
-            target.rename(backup)
-            try:
-                (stage / target.name).rename(target)
-            except BaseException:
-                backup.rename(target)
-                raise
-            backup.rename(stage / backup.name)
+        ingest.publish_outputs(clean, valid, dlq, pending.unionByName(rejected))
         return attempted
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ground-truth", type=Path, help="Verify post-replay totals including dlq_count")
     parser.add_argument("--out-dir", type=Path, default=Path("data/output_01"))
     parser.add_argument("--reason", action="append", help="Exact DLQ reason, repeatable")
     parser.add_argument("--repair-map", type=Path, help="JSON mapping event IDs to field patches")
@@ -95,6 +79,14 @@ def main() -> None:
         parser.error("provide --reason or a nonempty --repair-map")
     count = replay_dlq(args.out_dir, set(args.reason or []), patches)
     print(f"Replay candidates attempted: {count}")
+    if args.ground_truth:
+        if __package__:
+            from .reconcile import reconcile
+        else:
+            from reconcile import reconcile
+        if not reconcile(args.out_dir / "clean_events_parquet", args.ground_truth,
+                         args.out_dir / "dlq_events_jsonl"):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

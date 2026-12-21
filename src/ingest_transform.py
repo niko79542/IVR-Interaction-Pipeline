@@ -1,6 +1,7 @@
 import argparse
 from functools import reduce
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
@@ -148,7 +149,7 @@ def validate_events(raw_df: DataFrame) -> tuple[DataFrame, DataFrame]:
     return clean_candidates, dlq_df
 
 
-def deduplicate_events(clean_candidates: DataFrame) -> DataFrame:
+def deduplicate_events(clean_candidates: DataFrame, *, prefer_existing: bool = False) -> DataFrame:
     dedupe_window = Window.partitionBy("event_id").orderBy(
         # A valid correction can move the event time backwards.
         F.coalesce(F.col("payload.reprocessed"), F.lit(False)).desc(),
@@ -158,6 +159,7 @@ def deduplicate_events(clean_candidates: DataFrame) -> DataFrame:
         F.col("channel").asc(),
         F.col("event_type").asc(),
         F.to_json("payload").asc(),
+        *([F.col("_existing").desc()] if prefer_existing else []),
     )
 
     return (
@@ -165,6 +167,77 @@ def deduplicate_events(clean_candidates: DataFrame) -> DataFrame:
         .filter(F.col("rn") == 1)
         .drop("rn")
     )
+
+
+def publish_outputs(clean: Path, incoming: DataFrame, dlq: Path, pending: DataFrame) -> None:
+    """Stage local replacements before moving any live files. Requires one writer."""
+    spark = incoming.sparkSession
+    with TemporaryDirectory(dir=clean.parent) as temp:
+        stage = Path(temp)
+        staged_clean = stage / clean.name
+        staged_dlq = stage / dlq.name
+        replacements = []
+        if not clean.exists() or not any(clean.glob("event_date=*")):
+            # Initial load or one-time migration from the original flat layout.
+            combined = incoming
+            if clean.exists():
+                combined = spark.read.parquet(str(clean)).unionByName(incoming)
+            winners = deduplicate_events(combined)
+            if winners.isEmpty():
+                # Spark needs a file carrying the schema for an empty table.
+                winners.write.parquet(str(staged_clean))
+            else:
+                winners.write.partitionBy("event_date").parquet(str(staged_clean))
+            replacements.append((clean, staged_clean))
+        else:
+            existing = spark.read.parquet(str(clean))
+            # Search across dates because a correction can move an event.
+            matches = existing.join(incoming.select("event_id"), "event_id", "left_semi")
+            ranked = deduplicate_events(
+                matches.withColumn("_existing", F.lit(True)).unionByName(
+                    incoming.withColumn("_existing", F.lit(False))
+                ),
+                prefer_existing=True,
+            )
+            changes = ranked.filter(~F.col("_existing")).drop("_existing").persist()
+            try:
+                changed_ids = changes.select("event_id")
+                old = matches.join(changed_ids, "event_id", "left_semi")
+                dates = changes.select("event_date").union(old.select("event_date"))
+                affected = [r.event_date for r in dates.distinct().collect()]
+                if affected:
+                    keep = existing.filter(F.col("event_date").isin(affected)).join(
+                        changed_ids, "event_id", "left_anti"
+                    )
+                    keep.unionByName(changes).write.partitionBy("event_date").parquet(str(staged_clean))
+                    for day in affected:
+                        name = f"event_date={day}"
+                        # A missing staged date means its last event moved away.
+                        replacements.append((clean / name, staged_clean / name))
+            finally:
+                changes.unpersist()
+
+        pending.write.json(str(staged_dlq))
+        replacements.append((dlq, staged_dlq))
+        # Roll back completed moves in reverse order on a publication error.
+        backups = clean.parent / ".etl-backups"
+        backups.mkdir()
+        undo = []
+        try:
+            for target, source in replacements:
+                if target.exists():
+                    backup = backups / target.name
+                    target.rename(backup)
+                    undo.append((backup, target))
+                if source.exists():
+                    source.rename(target)
+                    undo.append((target, source))
+        except BaseException:
+            for current, previous in reversed(undo):
+                current.rename(previous)
+            backups.rmdir()
+            raise
+        backups.rename(stage / "previous")
 
 
 def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
@@ -176,17 +249,16 @@ def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
 
     raw_df = spark.read.json(str(input_jsonl))
     clean_candidates, dlq_df = validate_events(raw_df)
-    deduped_df = deduplicate_events(clean_candidates)
-    raw_count = raw_df.count()
-    print(f"DEBUG raw_df.count(): {raw_count}")
-
     output_dir.mkdir(parents=True, exist_ok=True)
     valid_out = output_dir / "clean_events_parquet"
     dlq_out = output_dir / "dlq_events_jsonl"
-
-    deduped_df.write.mode("overwrite").parquet(str(valid_out))
-    dlq_df.write.mode("overwrite").json(str(dlq_out))
-
+    if dlq_out.exists():
+        previous = spark.read.schema(dlq_df.schema).json(str(dlq_out))
+        # Retain unrelated failures and avoid adding a second copy on retry.
+        dlq_df = previous.unionByName(dlq_df.exceptAll(previous))
+    publish_outputs(valid_out, clean_candidates, dlq_out, dlq_df)
+    deduped_df = spark.read.parquet(str(valid_out))
+    dlq_df = spark.read.text(str(dlq_out))
     clean_count = deduped_df.count()
     dlq_count = dlq_df.count()
     total_dur = (
