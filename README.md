@@ -4,6 +4,10 @@ An idempotent, fault-tolerant PySpark ETL pipeline that ingests Genesys-style te
 
 ---
 
+## Result
+
+7,692 raw events → 6,961 clean, 301 quarantined, 430 deduped, 448,905.12s reconciled
+
 ## Quick start
 
 Run these commands from the project root on Linux, WSL, or macOS with GNU Make, Python 3 with `venv`, and Java on your PATH. The local test environment uses Python 3.14 and OpenJDK 25.
