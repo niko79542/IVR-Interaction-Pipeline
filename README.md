@@ -69,3 +69,24 @@ etl_project/
 │   └── test_pipeline.py          # End-to-end, idempotency, drift & failure tests
 └── scripts/generate_events.py            # Synthetic batch generator with injected edge cases
 ```
+
+## Replay quarantined events
+
+Run replay with exclusive access to a local ingestion output directory. It stages
+both datasets before replacing them in place. The two directory swaps are
+separate, so readers should wait for replay to finish.
+
+```bash
+.venv/bin/python src/replay_dlq.py --out-dir data/output_01 --reason schema_drift_extra_field
+.venv/bin/python src/replay_dlq.py --out-dir data/output_01 --repair-map repairs.json
+```
+
+The first command discards unknown top-level fields on matching rows. The second
+applies top-level replacements by event ID. For example, a repairs.json file
+could contain `{"evt_123": {"duration_sec": 12.5}}`. A payload patch replaces
+the whole payload. When supplied, repeated `--reason` options select rows with
+any matching reason and restrict which patches apply.
+
+Replay validates candidates again and ranks them alongside existing clean events
+using the [ingestion rules](rulesForDeDupe.md). Unselected rows and failed
+repairs remain quarantined. The attempted count includes failed repairs.

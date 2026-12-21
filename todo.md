@@ -47,3 +47,51 @@ Keep the layout small enough that an interviewer can read through the core logic
     tests/test_reliability.py — unit/integration tests covering duplicates, out-of-order/late events, schema drift, DLQ replay, and reconciliation failures
 
     benchmarks/tradeoffs.md — Spark vs. non-Spark trade-offs, file sizing/partitioning notes, run timings, and how AI was used to find edge cases and debug failures
+
+
+=====
+
+
+1. DLQ Replay & Backfill Idempotency (Closes the Biggest Reliability Gap)
+
+Right now your DLQ is write-only. A real banking/telephony reliability story proves you can fix and replay quarantined records without double-counting or clobbering newer state.
+
+    Build src/replay_dlq.py:
+
+        Reads dlq_events_jsonl, filters by dlq_reason (or a manual repair_map / patch rule for known issues like schema_drift_extra_field or patched duration_sec), and emits repaired candidate records.
+
+        Runs those repaired rows through the same validation + event_id merge/dedupe contract as ingest_transform.py so replay is idempotent.
+
+    Add partition-scoped / merge-keyed writes:
+
+        Document and implement an overwrite-by-partition (event_date / batch_id) or merge-on-event_id pattern instead of blind full-table overwrites, so backfilling one day or replaying 10M events doesn't mutate unrelated partitions.
+
+    Re-reconcile after replay:
+
+        Verify that replaying repaired DLQ rows moves dlq_count down, raises clean_count / total_duration_sec to the expected post-repair truth, and keeps distinct(event_id) == count(*).
+
+2. Scale, Cost & Latency Benchmarks (Separates Senior Systems Engineers)
+
+A 7,692-row local run proves correctness, not operational economics. Add a benchmarks/ harness (even if run locally or on a sampled scale test first) that measures:
+
+    Scale & throughput (e.g., 1M–10M synthetic events):
+
+        Wall-clock runtime, peak memory, shuffle spill, and P95/P99 stage/batch latency (plus failure-recovery time after a simulated bad batch).
+
+    Storage & scan-cost levers:
+
+        Partition pruning (event_date, channel), target Parquet file sizing (avoiding small-file sprawl), compression (snappy vs. zstd), and column projection vs. SELECT *.
+
+    Decision matrix (benchmarks/tradeoffs.md):
+
+        Explicit guidance on when not to use Spark—e.g., EventBridge/Lambda + SQS for low-latency single-event routing, warehouse SQL/dbt for set-based joins/aggregations already in Redshift/Snowflake, and PySpark/EMR/Glue only when multi-GB/TB distributed shuffles, windowing, or mixed-format parsing justify JVM overhead.
+
+3. AI-Assisted Reliability Artifacts (Proof, Not Claims)
+
+Instead of generic AI mentions, commit concrete artifacts showing how AI tightened correctness:
+
+    Adversarial fixture generator: A seedable script/test set covering clock skew, reprocessed=True with stale event_ts, negative/NaN durations, Unicode/control chars in payload, and billing_tier_v2 drift.
+
+    Transformation audit checklist (docs/sql_spark_audit.md): Document the subtle traps you caught and tested—ANSI try_cast vs. cast, NULL propagation in NOT IN / joins, from_json widening when payload mixes objects and strings, and deterministic Window tie-breakers.
+
+    Incident postmortem note: A short write-up of the real bugs you hit during this build (the 0D1 path/schema-widening surprise, F.greatest single-column failure, and ANSI NumberFormatException on not_a_number) and the guardrails/tests added so they can't recur.

@@ -2,7 +2,7 @@ import argparse
 from functools import reduce
 from pathlib import Path
 
-from pyspark.sql import SparkSession, Window
+from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     BooleanType,
@@ -52,14 +52,11 @@ def build_spark(app_name: str = "ivr-event-pipeline") -> SparkSession:
     )
 
 
-def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
-    if not input_jsonl.exists():
-        raise FileNotFoundError(f"Input file not found: {input_jsonl}")
+def validate_events(raw_df: DataFrame) -> tuple[DataFrame, DataFrame]:
+    # A replay subset may be missing an entire column omitted by Spark JSON.
+    for name in sorted(EXPECTED_TOP_LEVEL_COLS.difference(raw_df.columns)):
+        raw_df = raw_df.withColumn(name, F.lit(None).cast("string"))
 
-    spark = build_spark()
-    spark.sparkContext.setLogLevel("WARN")
-
-    raw_df = spark.read.json(str(input_jsonl))
     raw_with_meta = raw_df.withColumn(
         "raw_json", F.to_json(F.struct(*[F.col(c) for c in raw_df.columns]))
     )
@@ -100,9 +97,9 @@ def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
             F.col("session_id").isNull() | (F.trim(F.col("session_id").cast("string")) == ""),
             F.lit("missing_session_id"),
         ),
-        F.when(~F.col("channel").isin(VALID_CHANNELS), F.lit("invalid_channel")),
+        F.when(F.col("channel").isNull() | ~F.col("channel").isin(VALID_CHANNELS), F.lit("invalid_channel")),
         F.when(
-            ~F.col("event_type").isin(VALID_EVENT_TYPES),
+            F.col("event_type").isNull() | ~F.col("event_type").isin(VALID_EVENT_TYPES),
             F.lit("invalid_event_type"),
         ),
         F.when(parsed_ts.isNull(), F.lit("invalid_event_ts")),
@@ -148,6 +145,10 @@ def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
         F.col("parsed_payload").alias("payload"),
     )
 
+    return clean_candidates, dlq_df
+
+
+def deduplicate_events(clean_candidates: DataFrame) -> DataFrame:
     dedupe_window = Window.partitionBy("event_id").orderBy(
         # A valid correction can move the event time backwards.
         F.coalesce(F.col("payload.reprocessed"), F.lit(False)).desc(),
@@ -159,15 +160,23 @@ def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
         F.to_json("payload").asc(),
     )
 
-    print(f"DEBUG dlq_df.count(): {dlq_df.count()}")
-    print(f"DEBUG clean_candidates.count(): {clean_candidates.count()}")
-
-    deduped_df = (
+    return (
         clean_candidates.withColumn("rn", F.row_number().over(dedupe_window))
         .filter(F.col("rn") == 1)
         .drop("rn")
     )
 
+
+def run_pipeline(input_jsonl: Path, output_dir: Path) -> None:
+    if not input_jsonl.exists():
+        raise FileNotFoundError(f"Input file not found: {input_jsonl}")
+
+    spark = build_spark()
+    spark.sparkContext.setLogLevel("WARN")
+
+    raw_df = spark.read.json(str(input_jsonl))
+    clean_candidates, dlq_df = validate_events(raw_df)
+    deduped_df = deduplicate_events(clean_candidates)
     raw_count = raw_df.count()
     print(f"DEBUG raw_df.count(): {raw_count}")
 
