@@ -152,3 +152,7 @@ truth files without this field expect a nonempty queue when supplied.
 A mismatch exits with status 1 and leaves the published data available for
 inspection. Repairs that lose ranking can reduce the DLQ without increasing
 the clean count or duration.
+
+## Benchmarks
+
+Run the [local Spark benchmark](benchmarks/README.md) to measure throughput, recovery, memory, spill, file sizes and scan costs. See the [execution engine decision matrix](benchmarks/tradeoffs.md) for alternatives to Spark.
