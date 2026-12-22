@@ -1,4 +1,4 @@
-# Case Study: Fault-Tolerant PySpark ETL for Genesys IVR Events
+# Case Study: Fault-Tolerant PySpark ETL for Genesys IVR Events [Github](https://github.com/niko79542/IVR-Interaction-Pipeline/tree/master)
 
 **Summary:** An idempotent PySpark pipeline for telephony/IVR telemetry that prevents ANSI-mode crashes, quarantines malformed or schema-drifted payloads to a Dead-Letter Queue (DLQ), performs deterministic correction-aware deduplication, and reconciles outputs against ground truth.
 
