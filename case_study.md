@@ -17,7 +17,7 @@
 - **Recovery (10k repairs):** 28.12s to reach 900k distinct events and an empty DLQ (showing key matching and partition rewrites dominate recovery cost, not raw repair count).
 - **Storage layout:** Zstandard cut Parquet size by ~31% vs. Snappy (10.72 MB vs. 15.57 MB on 7 date files); smaller row caps inflated file count (63 files, 17.94 MB) without helping targeted IVR reads.
 
-## Key Trade-Offs & Scale Decisions
+## Key Trade-Offs & 10M+ Record Scale Decisions
 
 - **Engine fit:** EventBridge/SQS/Lambda for low-latency streaming, SQL/dbt for in-warehouse transforms, PySpark for multi-GB/TB batch jobs.
 - **Partitioning & pruning:** Prefer column projection and partition pruning before adding extra folders; watch for partition-key blind spots (e.g., filtering across event dates) and small-file metadata tax.
